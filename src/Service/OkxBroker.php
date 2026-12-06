@@ -220,6 +220,7 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
         }
         $requestPath = $path.($query ? '?'.http_build_query(array_filter($query, static fn (mixed $value): bool => null !== $value)) : '');
         $timestamp = (new DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z');
+
         try {
             $answer = $this->httpClient->request('GET', rtrim($this->url, '/').$requestPath, [
                 'headers' => $signed ? [
