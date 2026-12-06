@@ -16,6 +16,7 @@ use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
+use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
 use Wexample\SymfonyRemoteMarketBroker\Interface\AccountBalanceReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
@@ -215,7 +216,7 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
         bool $signed = true
     ): array {
         if (null === $this->httpClient || ($signed && ! $this->isConfigured())) {
-            throw new BrokerException('OKX is not configured: an API key, its secret and passphrase are needed.');
+            throw new BrokerNotConfiguredException('OKX is not configured: an API key, its secret and passphrase are needed.');
         }
         $requestPath = $path.($query ? '?'.http_build_query(array_filter($query, static fn (mixed $value): bool => null !== $value)) : '');
         $timestamp = (new DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z');
