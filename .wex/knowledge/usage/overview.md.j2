@@ -8,6 +8,8 @@ wexample_symfony_remote_market_broker_okx:
     api_passphrase: '%env(OKX_API_PASSPHRASE)%'
 ```
 
+Without configuration, every value comes from the environment: `url` from `OKX_API_URL` too, else its default.
+
 The three credentials default to the `OKX_API_KEY`, `OKX_API_SECRET` and `OKX_API_PASSPHRASE` environment variables. One missing, the broker's status reads Unconfigured and every reading throws `BrokerException`.
 
 An account opened in the European Economic Area answers on `https://eea.okx.com` only: `www.okx.com` answers `50119 API key doesn't exist` for its key.
