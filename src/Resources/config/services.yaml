@@ -1,0 +1,13 @@
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+        public: false
+
+    Wexample\SymfonyRemoteMarketBrokerOkx\Service\OkxBroker:
+        arguments:
+            $httpClient: '@?http_client'
+            $url: '%wexample_symfony_remote_market_broker_okx.url%'
+            $apiKey: '%wexample_symfony_remote_market_broker_okx.api_key%'
+            $apiSecret: '%wexample_symfony_remote_market_broker_okx.api_secret%'
+            $apiPassphrase: '%wexample_symfony_remote_market_broker_okx.api_passphrase%'

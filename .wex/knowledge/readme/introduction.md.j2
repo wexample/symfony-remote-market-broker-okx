@@ -1,0 +1,1 @@
+`symfony-remote-market-broker-okx` is OKX for `symfony-remote-market-broker`: an account read with a read-only API key — its worth, its derivatives' open positions, its fills —, and a remote of `symfony-remote` whose check says whether the key may do more than read.

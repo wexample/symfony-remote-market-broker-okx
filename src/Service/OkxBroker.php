@@ -1,0 +1,231 @@
+<?php
+
+namespace Wexample\SymfonyRemoteMarketBrokerOkx\Service;
+
+use DateTimeImmutable;
+use DateTimeInterface;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Wexample\PhpRemote\Class\RemoteStatus;
+use Wexample\PhpRemote\Interface\RemoteInterface;
+use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
+use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
+use Wexample\SymfonyRemoteMarketBroker\Class\AccountPosition;
+use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
+use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
+use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
+use Wexample\SymfonyRemoteMarketBroker\Interface\AccountBalanceReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\PositionReaderInterface;
+
+/**
+ * An OKX account, read with a read-only API key (`/api/v5/account`, `/trade`).
+ *
+ * Its worth is OKX's own `totalEq`, in US dollars: every currency it holds,
+ * spot and margin, at OKX's prices. Its positions are its derivatives' —
+ * swaps, futures, options, margin —: what it holds on spot is in its balance.
+ * Its fills are read back three months at most, OKX's own limit, one kind of
+ * instrument after another.
+ *
+ * A request is signed with the key's secret and carries its passphrase. An
+ * account opened in the European Economic Area answers on `eea.okx.com` only.
+ */
+class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, RemoteInterface
+{
+    public const string DEFAULT_URL = 'https://www.okx.com';
+
+    /** Every kind of instrument a fill can be on: OKX reads the history of one at a time. */
+    private const array INSTRUMENT_TYPES = ['SPOT', 'MARGIN', 'SWAP', 'FUTURES', 'OPTION'];
+
+    /** The fills a page of the history holds at most. */
+    private const int FILLS_PAGE = 100;
+
+    public function __construct(
+        private readonly ?HttpClientInterface $httpClient = null,
+        private readonly string $url = self::DEFAULT_URL,
+        private readonly ?string $apiKey = null,
+        private readonly ?string $apiSecret = null,
+        private readonly ?string $apiPassphrase = null,
+    ) {
+    }
+
+    public function getName(): string
+    {
+        return 'okx';
+    }
+
+    public function getKey(): string
+    {
+        return 'market_broker_okx';
+    }
+
+    public function getLabel(): string
+    {
+        return 'OKX account';
+    }
+
+    public function checkStatus(): RemoteStatus
+    {
+        if (! $this->isConfigured()) {
+            return RemoteStatus::unconfigured('No OKX API key, secret or passphrase.');
+        }
+        $account = $this->get('/api/v5/account/config')[0] ?? [];
+
+        // A key that may trade or withdraw works as well, but holds more than this needs.
+        return 'read_only' === ($account['perm'] ?? null)
+            ? RemoteStatus::up()
+            : RemoteStatus::up(sprintf('The key may do more than read: %s.', $account['perm'] ?? 'unknown'));
+    }
+
+    public function readBalance(): AccountBalance
+    {
+        $account = $this->get('/api/v5/account/balance')[0] ?? throw new BrokerException('OKX answered no account.');
+
+        return new AccountBalance(
+            self::decimal($account['totalEq'] ?? null) ?? '0',
+            'USD',
+            null,
+            self::dateOf($account['uTime'] ?? null),
+            $account,
+        );
+    }
+
+    public function readPositions(): iterable
+    {
+        $positions = [];
+        foreach ($this->get('/api/v5/account/positions') as $position) {
+            $quantity = self::decimal($position['pos'] ?? null);
+            if (null === $quantity || 0 === preg_match('/[1-9]/', $quantity)) {
+                continue;
+            }
+            // In net mode a short is a negative size; in long/short mode the side says it.
+            $short = 'short' === ($position['posSide'] ?? null) || str_starts_with($quantity, '-');
+            $positions[] = new AccountPosition(
+                $position['instId'],
+                $short ? PositionSide::Short : PositionSide::Long,
+                ltrim($quantity, '-'),
+                $position['ccy'] ?? 'USD',
+                self::decimal($position['avgPx'] ?? null),
+                self::decimal($position['markPx'] ?? null),
+                self::decimal($position['upl'] ?? null),
+                null === self::decimal($position['lever'] ?? null) ? null : (float) $position['lever'],
+                $position,
+            );
+        }
+
+        return $positions;
+    }
+
+    public function readFills(
+        DateTimeInterface $from,
+        ?DateTimeInterface $to = null
+    ): iterable {
+        $fills = [];
+        foreach (self::INSTRUMENT_TYPES as $type) {
+            $query = ['instType' => $type, 'begin' => self::msOf($from), 'limit' => self::FILLS_PAGE];
+            if (null !== $to) {
+                $query['end'] = self::msOf($to);
+            }
+            // Newest first, a page after another: `after` asks for the older ones.
+            do {
+                $page = $this->get('/api/v5/trade/fills-history', $query);
+                foreach ($page as $fill) {
+                    $fills[] = self::fillOf($type, $fill);
+                }
+                $query['after'] = end($page)['billId'] ?? null;
+            } while (self::FILLS_PAGE === count($page) && null !== $query['after']);
+        }
+        usort($fills, static fn (AccountFill $first, AccountFill $second): int => $first->dateExecuted <=> $second->dateExecuted);
+
+        return $fills;
+    }
+
+    /**
+     * @param array<string, mixed> $fill
+     */
+    private static function fillOf(
+        string $type,
+        array $fill
+    ): AccountFill {
+        $fee = self::decimal($fill['fee'] ?? null) ?? '0';
+
+        return new AccountFill(
+            $type.':'.$fill['instId'].':'.$fill['tradeId'],
+            $fill['instId'],
+            'sell' === $fill['side'] ? FillSide::Sell : FillSide::Buy,
+            $fill['fillSz'],
+            $fill['fillPx'],
+            // OKX says a fee charged negative and a rebate positive: the other way round from AccountFill.
+            match (true) {
+                0 === preg_match('/[1-9]/', $fee) => '0',
+                str_starts_with($fee, '-') => substr($fee, 1),
+                default => '-'.$fee,
+            },
+            $fill['feeCcy'] ?? '',
+            self::dateOf($fill['ts'] ?? null),
+            ($fill['ordId'] ?? '') ?: null,
+            self::decimal($fill['fillPnl'] ?? null),
+            $fill,
+        );
+    }
+
+    /**
+     * The `data` of a signed GET.
+     *
+     * @param array<string, scalar|null> $query
+     *
+     * @return list<array<string, mixed>>
+     *
+     * @throws BrokerException unconfigured, out of reach, or an error from OKX
+     */
+    private function get(
+        string $path,
+        array $query = []
+    ): array {
+        if (! $this->isConfigured()) {
+            throw new BrokerException('OKX is not configured: an API key, its secret and passphrase are needed.');
+        }
+        $requestPath = $path.($query ? '?'.http_build_query(array_filter($query, static fn (mixed $value): bool => null !== $value)) : '');
+        $timestamp = (new DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z');
+        try {
+            $answer = $this->httpClient->request('GET', rtrim($this->url, '/').$requestPath, [
+                'headers' => [
+                    'OK-ACCESS-KEY' => $this->apiKey,
+                    'OK-ACCESS-SIGN' => base64_encode(hash_hmac('sha256', $timestamp.'GET'.$requestPath, (string) $this->apiSecret, true)),
+                    'OK-ACCESS-TIMESTAMP' => $timestamp,
+                    'OK-ACCESS-PASSPHRASE' => $this->apiPassphrase,
+                ],
+            ])->toArray(false);
+        } catch (ExceptionInterface $exception) {
+            throw new BrokerException('OKX is out of reach: '.$exception->getMessage(), 0, $exception);
+        }
+        if ('0' !== (string) ($answer['code'] ?? '')) {
+            throw new BrokerException(sprintf('OKX refused %s: %s %s', $path, $answer['code'] ?? '?', $answer['msg'] ?? ''));
+        }
+
+        return $answer['data'] ?? [];
+    }
+
+    private function isConfigured(): bool
+    {
+        return null !== $this->httpClient && '' !== (string) $this->apiKey && '' !== (string) $this->apiSecret && '' !== (string) $this->apiPassphrase;
+    }
+
+    /** A decimal OKX sends, or null for the empty text it sends for a value it has not. */
+    private static function decimal(mixed $value): ?string
+    {
+        return null === $value || '' === $value ? null : (string) $value;
+    }
+
+    private static function dateOf(mixed $milliseconds): DateTimeImmutable
+    {
+        return null === self::decimal($milliseconds)
+            ? new DateTimeImmutable()
+            : DateTimeImmutable::createFromFormat('U.v', sprintf('%d.%03d', intdiv((int) $milliseconds, 1000), (int) $milliseconds % 1000));
+    }
+
+    private static function msOf(DateTimeInterface $date): string
+    {
+        return $date->format('Uv');
+    }
+}

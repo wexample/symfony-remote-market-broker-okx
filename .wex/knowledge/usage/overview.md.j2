@@ -1,0 +1,23 @@
+## Configuration
+
+```yaml
+wexample_symfony_remote_market_broker_okx:
+    url: 'https://eea.okx.com'   # default https://www.okx.com
+    api_key: '%env(OKX_API_KEY)%'
+    api_secret: '%env(OKX_API_SECRET)%'
+    api_passphrase: '%env(OKX_API_PASSPHRASE)%'
+```
+
+The three credentials default to the `OKX_API_KEY`, `OKX_API_SECRET` and `OKX_API_PASSPHRASE` environment variables. One missing, the broker's status reads Unconfigured and every reading throws `BrokerException`.
+
+An account opened in the European Economic Area answers on `https://eea.okx.com` only: `www.okx.com` answers `50119 API key doesn't exist` for its key.
+
+## What it reads
+
+`OkxBroker` (named `okx`) is a balance, position and fill reader:
+
+- `readBalance()`: OKX's `totalEq`, in US dollars — every currency the account holds, at OKX's prices.
+- `readPositions()`: its derivatives' positions — swaps, futures, options, margin —, the side from the mode they are held in; what it holds on spot is in its balance.
+- `readFills($from, $to)`: every kind of instrument, page after page, oldest first; three months back at most, OKX's limit. The fee is turned to `AccountFill`'s sign: OKX says a charge negative.
+
+`checkStatus()` reads the account's configuration: up, and said so when the key may trade or withdraw.
