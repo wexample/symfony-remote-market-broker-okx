@@ -11,12 +11,16 @@ use Wexample\PhpRemote\Interface\RemoteInterface;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountPosition;
+use Wexample\SymfonyRemoteMarketBroker\Class\BrokerFees;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
+use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Interface\AccountBalanceReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PositionReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
 
 /**
  * An OKX account, read with a read-only API key (`/api/v5/account`, `/trade`).
@@ -27,10 +31,14 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PositionReaderInterface;
  * Its fills are read back three months at most, OKX's own limit, one kind of
  * instrument after another.
  *
+ * Its fees are the account's own tier (`/account/trade-fee`) — a European
+ * account's are not the international site's. A price is the market's last
+ * trade, public.
+ *
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, RemoteInterface
+class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://www.okx.com';
 
@@ -116,6 +124,29 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
         return $positions;
     }
 
+    public function readFees(MarketKind $kind): BrokerFees
+    {
+        $type = match ($kind) {
+            MarketKind::Spot => 'SPOT',
+            MarketKind::Perpetual => 'SWAP',
+            MarketKind::Future => 'FUTURES',
+            default => throw new BrokerException(sprintf('OKX trades spot, perpetuals and futures, not %s markets.', $kind->value)),
+        };
+        $fees = $this->get('/api/v5/account/trade-fee', ['instType' => $type])[0] ?? throw new BrokerException('OKX answered no fee.');
+        // A contract margined in USDT says its own rates; OKX writes a charge negative.
+        $maker = self::decimal($fees['makerU'] ?? null) ?? $fees['maker'];
+        $taker = self::decimal($fees['takerU'] ?? null) ?? $fees['taker'];
+
+        return new BrokerFees(-(float) $maker, -(float) $taker, 'USD');
+    }
+
+    public function readPrice(string $symbol): string
+    {
+        $ticker = $this->get('/api/v5/market/ticker', ['instId' => $symbol], false)[0] ?? [];
+
+        return self::decimal($ticker['last'] ?? null) ?? throw new BrokerException(sprintf('OKX has no price for %s.', $symbol));
+    }
+
     public function readFills(
         DateTimeInterface $from,
         ?DateTimeInterface $to = null
@@ -170,7 +201,7 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
     }
 
     /**
-     * The `data` of a signed GET.
+     * The `data` of a GET, signed unless it reads what is public.
      *
      * @param array<string, scalar|null> $query
      *
@@ -180,21 +211,22 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
      */
     private function get(
         string $path,
-        array $query = []
+        array $query = [],
+        bool $signed = true
     ): array {
-        if (! $this->isConfigured()) {
+        if (null === $this->httpClient || ($signed && ! $this->isConfigured())) {
             throw new BrokerException('OKX is not configured: an API key, its secret and passphrase are needed.');
         }
         $requestPath = $path.($query ? '?'.http_build_query(array_filter($query, static fn (mixed $value): bool => null !== $value)) : '');
         $timestamp = (new DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z');
         try {
             $answer = $this->httpClient->request('GET', rtrim($this->url, '/').$requestPath, [
-                'headers' => [
+                'headers' => $signed ? [
                     'OK-ACCESS-KEY' => $this->apiKey,
                     'OK-ACCESS-SIGN' => base64_encode(hash_hmac('sha256', $timestamp.'GET'.$requestPath, (string) $this->apiSecret, true)),
                     'OK-ACCESS-TIMESTAMP' => $timestamp,
                     'OK-ACCESS-PASSPHRASE' => $this->apiPassphrase,
-                ],
+                ] : [],
             ])->toArray(false);
         } catch (ExceptionInterface $exception) {
             throw new BrokerException('OKX is out of reach: '.$exception->getMessage(), 0, $exception);

@@ -9,15 +9,33 @@ use Wexample\SymfonyRemoteMarketBrokerOkx\Service\OkxBroker;
 
 class ExtensionTest extends TestCase
 {
+    private const array VARIABLES = ['OKX_API_URL', 'OKX_API_KEY'];
+
+    /** @var array<string, string|false> what the machine holds, given back after the test */
+    private array $held = [];
+
+    protected function setUp(): void
+    {
+        // The machine's own variables must neither answer nor be shown by a failing test.
+        foreach (self::VARIABLES as $name) {
+            $this->held[$name] = getenv($name);
+            putenv($name);
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+    }
+
     protected function tearDown(): void
     {
-        unset($_SERVER['OKX_API_URL'], $_SERVER['OKX_API_KEY']);
+        foreach (self::VARIABLES as $name) {
+            unset($_ENV[$name], $_SERVER[$name]);
+            false === $this->held[$name] ? putenv($name) : putenv($name.'='.$this->held[$name]);
+        }
     }
 
     public function testTheAddressAndTheKeyComeFromTheEnvironment(): void
     {
-        $_SERVER['OKX_API_URL'] = 'https://eea.okx.com';
-        $_SERVER['OKX_API_KEY'] = 'from-env';
+        $_ENV['OKX_API_URL'] = 'https://eea.okx.com';
+        $_ENV['OKX_API_KEY'] = 'from-env';
 
         $broker = $this->built();
 

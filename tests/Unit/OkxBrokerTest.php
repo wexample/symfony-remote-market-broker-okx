@@ -8,6 +8,7 @@ use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Wexample\PhpRemote\Enum\RemoteState;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
+use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBrokerOkx\Service\OkxBroker;
@@ -104,6 +105,26 @@ class OkxBrokerTest extends TestCase
 
         $this->assertSame(RemoteState::Up, $status->state);
         $this->assertStringContainsString('read_only,trade', (string) $status->message);
+    }
+
+    public function testFeesAreTheAccountsTierTheirSignTurnedOver(): void
+    {
+        $spot = $this->broker([['code' => '0', 'data' => [['maker' => '-0.002', 'taker' => '-0.0035', 'makerU' => '', 'takerU' => '']]]])->readFees(MarketKind::Spot);
+        $swap = $this->broker([['code' => '0', 'data' => [['maker' => '-0.0003', 'taker' => '-0.0006', 'makerU' => '-0.0002', 'takerU' => '-0.0005']]]])->readFees(MarketKind::Perpetual);
+
+        $this->assertSame([0.002, 0.0035], [$spot->makerRate, $spot->takerRate]);
+        // A contract margined in USDT: its own rates.
+        $this->assertSame([0.0002, 0.0005], [$swap->makerRate, $swap->takerRate]);
+        $this->assertStringContainsString('instType=SWAP', end($this->requests)['url']);
+    }
+
+    public function testAPriceIsThePublicLastTradeAskedWithoutSigning(): void
+    {
+        $price = $this->broker([['code' => '0', 'data' => [['instId' => 'BTC-USDT', 'last' => '46016.9']]]])->readPrice('BTC-USDT');
+
+        $this->assertSame('46016.9', $price);
+        $this->assertArrayNotHasKey('ok-access-key', $this->headersOf(0));
+        $this->assertArrayNotHasKey('ok-access-sign', $this->headersOf(0));
     }
 
     /**
