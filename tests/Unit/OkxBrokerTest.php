@@ -127,6 +127,26 @@ class OkxBrokerTest extends TestCase
         $this->assertArrayNotHasKey('ok-access-sign', $this->headersOf(0));
     }
 
+    public function testItsMarketsAreItsLiveSpotPairsAndSwapsTheContractsBroughtToTheAsset(): void
+    {
+        $markets = $this->broker([
+            ['code' => '0', 'data' => [
+                ['instId' => 'BTC-USDT', 'baseCcy' => 'BTC', 'quoteCcy' => 'USDT', 'minSz' => '0.00001', 'lotSz' => '0.00000001', 'tickSz' => '0.1', 'state' => 'live'],
+                ['instId' => 'OLD-USDT', 'baseCcy' => 'OLD', 'quoteCcy' => 'USDT', 'state' => 'suspend'],
+            ]],
+            ['code' => '0', 'data' => [
+                ['instId' => 'BTC-USDT-SWAP', 'uly' => 'BTC-USDT', 'ctVal' => '0.01', 'minSz' => '0.01', 'lotSz' => '0.01', 'tickSz' => '0.1', 'lever' => '100', 'state' => 'live'],
+            ]],
+        ])->readMarkets();
+
+        $this->assertCount(2, $markets);
+        $this->assertSame(['BTC-USDT', 'BTC', 'USDT', MarketKind::Spot, '0.00001'], [$markets[0]->symbol, $markets[0]->baseAsset, $markets[0]->quoteAsset, $markets[0]->kind, $markets[0]->minQuantity]);
+        $this->assertSame(['BTC', MarketKind::Perpetual, '0.0001', '0.0001', 100.0], [$markets[1]->baseAsset, $markets[1]->kind, $markets[1]->minQuantity, $markets[1]->quantityStep, $markets[1]->maxLeverage]);
+        // Public: asked without the key.
+        $this->assertArrayNotHasKey('ok-access-key', $this->headersOf(0));
+    }
+
+
     /**
      * @param list<array<string, mixed>> $answers
      */

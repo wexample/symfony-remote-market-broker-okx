@@ -12,14 +12,17 @@ use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountPosition;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerFees;
+use Wexample\SymfonyRemoteMarketBroker\Class\ListedMarket;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
+use Wexample\SymfonyRemoteMarketBroker\Helper\DecimalHelper;
 use Wexample\SymfonyRemoteMarketBroker\Interface\AccountBalanceReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\MarketListReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PositionReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
 
@@ -34,17 +37,21 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  *
  * Its fees are the account's own tier (`/account/trade-fee`) — a European
  * account's are not the international site's. A price is the market's last
- * trade, public.
+ * trade, public. Its markets, its spot pairs and perpetual swaps live now,
+ * public too (`/public/instruments`).
  *
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, RemoteInterface
+class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://www.okx.com';
 
     /** Every kind of instrument a fill can be on: OKX reads the history of one at a time. */
     private const array INSTRUMENT_TYPES = ['SPOT', 'MARGIN', 'SWAP', 'FUTURES', 'OPTION'];
+
+    /** The kinds of instrument its markets are listed in: what an account buys outright, and its perpetuals. */
+    private const array LISTED_TYPES = ['SPOT' => MarketKind::Spot, 'SWAP' => MarketKind::Perpetual];
 
     /** The fills a page of the history holds at most. */
     private const int FILLS_PAGE = 100;
@@ -146,6 +153,51 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
         $ticker = $this->get('/api/v5/market/ticker', ['instId' => $symbol], false)[0] ?? [];
 
         return self::decimal($ticker['last'] ?? null) ?? throw new BrokerException(sprintf('OKX has no price for %s.', $symbol));
+    }
+
+    public function readMarkets(): array
+    {
+        $markets = [];
+        foreach (self::LISTED_TYPES as $type => $kind) {
+            foreach ($this->get('/api/v5/public/instruments', ['instType' => $type], false) as $instrument) {
+                if ('live' !== ($instrument['state'] ?? '')) {
+                    continue;
+                }
+                $markets[] = self::listedOf($kind, $instrument);
+            }
+        }
+
+        return $markets;
+    }
+
+    /**
+     * A spot pair in its base asset; a swap in contracts, each worth `ctVal` of its asset: its
+     * smallest order and its step brought to the asset.
+     *
+     * @param array<string, mixed> $instrument
+     */
+    private static function listedOf(
+        MarketKind $kind,
+        array $instrument
+    ): ListedMarket {
+        if (MarketKind::Spot === $kind) {
+            return new ListedMarket($instrument['instId'], $instrument['baseCcy'], $instrument['quoteCcy'], $kind, null, self::decimal($instrument['minSz'] ?? null), self::decimal($instrument['lotSz'] ?? null), self::decimal($instrument['tickSz'] ?? null), data: $instrument);
+        }
+        [$base, $quote] = array_pad(explode('-', (string) ($instrument['uly'] ?? $instrument['instFamily'] ?? '')), 2, '');
+        $contract = (float) ($instrument['ctVal'] ?? 1);
+
+        return new ListedMarket(
+            $instrument['instId'],
+            $base,
+            $quote,
+            $kind,
+            null,
+            DecimalHelper::fromFloat((float) ($instrument['minSz'] ?? 0) * $contract),
+            DecimalHelper::fromFloat((float) ($instrument['lotSz'] ?? 0) * $contract),
+            self::decimal($instrument['tickSz'] ?? null),
+            null === self::decimal($instrument['lever'] ?? null) ? null : (float) $instrument['lever'],
+            $instrument,
+        );
     }
 
     public function readFills(
