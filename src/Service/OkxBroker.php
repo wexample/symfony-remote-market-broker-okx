@@ -2,6 +2,11 @@
 
 namespace Wexample\SymfonyRemoteMarketBrokerOkx\Service;
 
+use Wexample\SymfonyRemoteMarketBroker\Class\BrokerCapabilities;
+use Wexample\SymfonyRemoteMarketBroker\Enum\MarginMode;
+use Wexample\SymfonyRemoteMarketBroker\Enum\OrderType;
+use Wexample\SymfonyRemoteMarketBroker\Enum\PositionMode;
+use Wexample\SymfonyRemoteMarketBroker\Interface\CapabilityReaderInterface;
 use DateTimeImmutable;
 use DateTimeInterface;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
@@ -43,7 +48,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
+class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://www.okx.com';
 
@@ -78,6 +83,21 @@ class OkxBroker implements AccountBalanceReaderInterface, PositionReaderInterfac
     public function getLabel(): string
     {
         return 'OKX account';
+    }
+
+    /**
+     * Its swaps sold short as bought, up to 100×; an account in long/short
+     * mode holds both sides of a market at once (net mode its default).
+     */
+    public function readCapabilities(): BrokerCapabilities
+    {
+        return new BrokerCapabilities(
+            canShort: true,
+            positionModes: [PositionMode::Net, PositionMode::Hedge],
+            maxLeverage: 100,
+            marginModes: [MarginMode::Cross, MarginMode::Isolated, MarginMode::Cash],
+            orderTypes: [OrderType::Market, OrderType::Limit, OrderType::StopMarket, OrderType::StopLimit],
+        );
     }
 
     public function checkStatus(): RemoteStatus
