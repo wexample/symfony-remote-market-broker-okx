@@ -10,6 +10,7 @@ use Wexample\PhpRemote\Enum\RemoteState;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
+use Wexample\SymfonyRemoteMarketBroker\Enum\TransferDirection;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBrokerOkx\Service\OkxBroker;
 
@@ -81,6 +82,54 @@ class OkxBrokerTest extends TestCase
         $this->assertStringContainsString('after=b101', $this->requests[1]['url']);
         $this->assertStringContainsString('instType=MARGIN', $this->requests[2]['url']);
         $this->assertStringContainsString('begin=1764547200000', $this->requests[0]['url']);
+    }
+
+    public function testTransfersAreTheDoneDepositsAndWithdrawalsOldestFirst(): void
+    {
+        $transfers = [...$this->broker([
+            ['code' => '0', 'data' => [
+                ['depId' => '7', 'ccy' => 'USDC', 'amt' => '50', 'state' => '0', 'ts' => '1764950400000', 'to' => '0xdep', 'from' => '', 'txId' => '0xwaiting'],
+                ['depId' => '6', 'ccy' => 'USDT', 'amt' => '10', 'state' => '2', 'ts' => '1764900000000', 'to' => '', 'from' => 'a***@mail.com', 'txId' => ''],
+                ['depId' => '5', 'ccy' => 'USDC', 'amt' => '100', 'state' => '1', 'ts' => '1764800000000', 'to' => '0xdep', 'from' => '', 'txId' => '0xin'],
+            ]],
+            ['code' => '0', 'data' => [
+                ['wdId' => '9', 'ccy' => 'USDC', 'amt' => '40', 'fee' => '1', 'feeCcy' => 'USDC', 'state' => '-1', 'ts' => '1764940000000', 'to' => '0xelsewhere', 'txId' => ''],
+                ['wdId' => '8', 'ccy' => 'TON', 'amt' => '3', 'fee' => '0.01', 'feeCcy' => 'ETH', 'state' => '2', 'ts' => '1764920000000', 'to' => 'UQton', 'txId' => 'tonhash'],
+                ['wdId' => '5', 'ccy' => 'USDC', 'amt' => '30', 'fee' => '0.5', 'feeCcy' => 'USDC', 'state' => '2', 'ts' => '1764850000000', 'to' => '0xelsewhere', 'txId' => '0xout'],
+            ]],
+        ])->readTransfers(new DateTimeImmutable('2025-12-01'), new DateTimeImmutable('2025-12-06'))];
+
+        $this->assertSame(['deposit:5', 'withdrawal:5', 'deposit:6', 'withdrawal:8'], array_map(static fn ($transfer): string => $transfer->externalId, $transfers));
+        $this->assertSame([TransferDirection::In, '100', 'USDC', '0', '0xdep', '0xin'], [$transfers[0]->direction, $transfers[0]->amount, $transfers[0]->currencyCode, $transfers[0]->fee, $transfers[0]->address, $transfers[0]->txId]);
+        $this->assertSame([TransferDirection::Out, '30', '0.5', '0xelsewhere', '0xout'], [$transfers[1]->direction, $transfers[1]->amount, $transfers[1]->fee, $transfers[1]->address, $transfers[1]->txId]);
+        // From another OKX account: no chain, the sender as address.
+        $this->assertSame(['a***@mail.com', null], [$transfers[2]->address, $transfers[2]->txId]);
+        // A fee paid in another currency is left in the data.
+        $this->assertSame('0', $transfers[3]->fee);
+        $this->assertSame('2025-12-05 07:33:20.000', $transfers[3]->occurredAt->format('Y-m-d H:i:s.v'));
+        $this->assertStringContainsString('/api/v5/asset/deposit-history?before=1764547199999&after=1764979200001&limit=100', $this->requests[0]['url']);
+        $this->assertStringContainsString('/api/v5/asset/withdrawal-history?', $this->requests[1]['url']);
+        $this->assertArrayHasKey('ok-access-sign', $this->headersOf(1));
+    }
+
+    public function testTransfersAreReadPageAfterPageTheLastMillisecondAskedAgain(): void
+    {
+        $deposit = static fn (int $id, int $ts): array => ['depId' => (string) $id, 'ccy' => 'USDC', 'amt' => '1', 'state' => '2', 'ts' => (string) $ts, 'to' => '0xdep', 'txId' => '0x'.$id];
+        $fullPage = array_map(static fn (int $index): array => $deposit(200 - $index, 1764950400000 - $index), range(0, 99));
+        $transfers = [...$this->broker([
+            ['code' => '0', 'data' => $fullPage],
+            // The oldest of the first page again, one older, one before `from` OKX would not send.
+            ['code' => '0', 'data' => [$deposit(101, 1764950399901), $deposit(100, 1764900000000), $deposit(99, 1764547100000)]],
+            ['code' => '0', 'data' => []],
+        ])->readTransfers(new DateTimeImmutable('2025-12-01'))];
+
+        $this->assertCount(101, $transfers);
+        $this->assertSame('deposit:100', $transfers[0]->externalId);
+        $this->assertSame('deposit:200', end($transfers)->externalId);
+        // Without `to`, the first page is the newest; the second asks for what is older than the first one's last, that millisecond included.
+        $this->assertStringNotContainsString('after=', $this->requests[0]['url']);
+        $this->assertStringContainsString('after=1764950399902', $this->requests[1]['url']);
+        $this->assertStringContainsString('withdrawal-history', $this->requests[2]['url']);
     }
 
     public function testAnErrorFromOkxIsABrokerException(): void

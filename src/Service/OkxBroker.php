@@ -11,6 +11,7 @@ use Wexample\PhpRemote\Interface\RemoteInterface;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountPosition;
+use Wexample\SymfonyRemoteMarketBroker\Class\AccountTransfer;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerCapabilities;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerFees;
 use Wexample\SymfonyRemoteMarketBroker\Class\ListedMarket;
@@ -20,6 +21,7 @@ use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
 use Wexample\SymfonyRemoteMarketBroker\Enum\OrderType;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionMode;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
+use Wexample\SymfonyRemoteMarketBroker\Enum\TransferDirection;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
 use Wexample\SymfonyRemoteMarketBroker\Helper\DecimalHelper;
@@ -30,6 +32,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\MarketListReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PositionReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
 
 /**
  * An OKX account, read with a read-only API key (`/api/v5/account`, `/trade`).
@@ -38,7 +41,8 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  * spot and margin, at OKX's prices. Its positions are its derivatives' —
  * swaps, futures, options, margin —: what it holds on spot is in its balance.
  * Its fills are read back three months at most, OKX's own limit, one kind of
- * instrument after another.
+ * instrument after another. Its transfers are its funding account's deposits
+ * and withdrawals (`/api/v5/asset`).
  *
  * Its fees are the account's own tier (`/account/trade-fee`) — a European
  * account's are not the international site's. A price is the market's last
@@ -48,7 +52,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
+class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://www.okx.com';
 
@@ -60,6 +64,15 @@ class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterf
 
     /** The fills a page of the history holds at most. */
     private const int FILLS_PAGE = 100;
+
+    /** The deposits or withdrawals a page of their history holds at most. */
+    private const int TRANSFERS_PAGE = 100;
+
+    /** A deposit's states once it is in the account: credited (`1`), withdrawable (`2`). */
+    private const array DEPOSITED = ['1', '2'];
+
+    /** A withdrawal's state once it is done: success (`2`). */
+    private const array WITHDRAWN = ['2'];
 
     public function __construct(
         private readonly ?HttpClientInterface $httpClient = null,
@@ -270,6 +283,109 @@ class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterf
             ($fill['ordId'] ?? '') ?: null,
             self::decimal($fill['fillPnl'] ?? null),
             $fill,
+        );
+    }
+
+    /**
+     * The funding account's deposits and withdrawals: what reaches or leaves
+     * OKX — on a chain, or to and from another OKX account (`type` 3, an
+     * internal transfer, no chain's transaction). A move between its funding
+     * and its trading account is in neither history: it stays in the account.
+     *
+     * A deposit counts once credited (`state` 1, not withdrawable yet, or 2):
+     * it is in the account. A withdrawal once it succeeded (`state` 2): one
+     * waiting, under review, on its way to the chain, canceled or failed is
+     * not. A withdrawal's `amt` is what was sent, its `fee` taken apart from
+     * it — counted when in the currency sent, left in the data otherwise. Its
+     * `ts` is when it was asked for, a deposit's when OKX recorded it.
+     *
+     * `address`: where a withdrawal went (`to`: a chain address, or an
+     * account's email, phone or UID); for a deposit, the account's own deposit
+     * address it reached (`to`) — what a withdrawal elsewhere was sent to —,
+     * else the OKX account it came from (`from`, masked).
+     */
+    public function readTransfers(
+        DateTimeInterface $from,
+        ?DateTimeInterface $to = null
+    ): iterable {
+        $transfers = [];
+        foreach ($this->history('/api/v5/asset/deposit-history', 'depId', $from, $to) as $deposit) {
+            if (in_array($deposit['state'] ?? null, self::DEPOSITED, true)) {
+                $transfers[] = self::transferOf(TransferDirection::In, 'deposit:'.$deposit['depId'], '0', self::decimal($deposit['to'] ?? null) ?? self::decimal($deposit['from'] ?? null), $deposit);
+            }
+        }
+        foreach ($this->history('/api/v5/asset/withdrawal-history', 'wdId', $from, $to) as $withdrawal) {
+            if (in_array($withdrawal['state'] ?? null, self::WITHDRAWN, true)) {
+                $fee = in_array($withdrawal['feeCcy'] ?? '', ['', $withdrawal['ccy']], true) ? self::decimal($withdrawal['fee'] ?? null) : null;
+                $transfers[] = self::transferOf(TransferDirection::Out, 'withdrawal:'.$withdrawal['wdId'], $fee ?? '0', self::decimal($withdrawal['to'] ?? null), $withdrawal);
+            }
+        }
+        $transfers = array_values(array_filter($transfers));
+        usort($transfers, static fn (AccountTransfer $first, AccountTransfer $second): int => $first->occurredAt <=> $second->occurredAt);
+
+        return $transfers;
+    }
+
+    /**
+     * A history's records in [from, to], whatever their state, by id. Newest
+     * first, `TRANSFERS_PAGE` a page: `after` asks for the older ones, `before`
+     * for the newer, both exclusive. A full page asks for the next up to its
+     * last millisecond, that one included — what it gives again is known by
+     * its id.
+     *
+     * @return array<string, array<string, mixed>>
+     */
+    private function history(
+        string $path,
+        string $idField,
+        DateTimeInterface $from,
+        ?DateTimeInterface $to
+    ): array {
+        $first = (int) self::msOf($from);
+        $last = null === $to ? null : (int) self::msOf($to);
+        $query = ['before' => (string) max($first - 1, 0), 'after' => null === $last ? null : (string) ($last + 1), 'limit' => self::TRANSFERS_PAGE];
+        $records = [];
+        do {
+            $page = $this->get($path, $query);
+            $known = count($records);
+            foreach ($page as $record) {
+                $records[(string) $record[$idField]] = $record;
+            }
+            $oldest = self::decimal(end($page)['ts'] ?? null);
+            $query['after'] = null === $oldest ? null : (string) ((int) $oldest + 1);
+            // A full page of one millisecond would be asked for again and again.
+        } while (self::TRANSFERS_PAGE === count($page) && count($records) > $known && null !== $oldest);
+
+        return array_filter($records, static fn (array $record): bool => (int) $record['ts'] >= $first && (null === $last || (int) $record['ts'] <= $last));
+    }
+
+    /**
+     * @param array<string, mixed> $record
+     *
+     * @return AccountTransfer|null none for nothing moved
+     */
+    private static function transferOf(
+        TransferDirection $direction,
+        string $id,
+        string $fee,
+        ?string $address,
+        array $record
+    ): ?AccountTransfer {
+        $amount = self::decimal($record['amt'] ?? null);
+        if (null === $amount || 0 === preg_match('/[1-9]/', $amount)) {
+            return null;
+        }
+
+        return new AccountTransfer(
+            $id,
+            $direction,
+            $amount,
+            $record['ccy'],
+            self::dateOf($record['ts'] ?? null),
+            $fee,
+            $address,
+            self::decimal($record['txId'] ?? null),
+            $record,
         );
     }
 
