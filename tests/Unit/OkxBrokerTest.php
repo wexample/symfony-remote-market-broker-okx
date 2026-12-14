@@ -195,6 +195,79 @@ class OkxBrokerTest extends TestCase
         $this->assertArrayNotHasKey('ok-access-key', $this->headersOf(0));
     }
 
+    public function testCandlesArePublicUtcDaysOldestFirstTheVolumeInTheBaseAsset(): void
+    {
+        $candles = $this->broker([['code' => '0', 'data' => [
+            ['1764979200000', '90500', '91000', '90000', '90800', '12.5', '1133750', '1133750', '0'],
+            ['1764892800000', '90000', '91200', '89500', '90500', '20.25', '1832625', '1832625', '1'],
+        ]]])->readCandles('BTC-USDT', 86400, new DateTimeImmutable('2025-12-05'), new DateTimeImmutable('2025-12-06'));
+
+        $this->assertCount(2, $candles);
+        $this->assertSame(['2025-12-05 00:00:00', 86400, '90000', '91200', '89500', '90500', '20.25'], [$candles[0]->openedAt->format('Y-m-d H:i:s'), $candles[0]->seconds, $candles[0]->open, $candles[0]->high, $candles[0]->low, $candles[0]->close, $candles[0]->volume]);
+        $this->assertSame(['2025-12-06 00:00:00', '0'], [$candles[1]->openedAt->format('Y-m-d H:i:s'), $candles[1]->data['confirm']]);
+        // The day opens at 00:00 UTC; the window's bounds both exclusive, one millisecond out.
+        $this->assertSame('https://eea.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=1Dutc&after=1764979200001&before=1764892799999&limit=300', $this->requests[0]['url']);
+        $this->assertCount(1, $this->requests);
+        $this->assertArrayNotHasKey('ok-access-key', $this->headersOf(0));
+    }
+
+    public function testASwapsCandleVolumeIsInItsAssetNotInContracts(): void
+    {
+        $candles = $this->broker([['code' => '0', 'data' => [
+            ['1797206400000', '47570.2', '48000', '46621.8', '46971.9', '7024926.98', '70249.2698', '3317839366.77097', '0'],
+        ]]])->readCandles('BTC-USDT-SWAP', 604800, new DateTimeImmutable('2026-12-14'));
+
+        $this->assertSame('70249.2698', $candles[0]->volume);
+        $this->assertStringContainsString('bar=1Wutc', $this->requests[0]['url']);
+        // Up to the present: no older bound.
+        $this->assertStringNotContainsString('after=', $this->requests[0]['url']);
+    }
+
+    public function testEveryWidthHasItsBarAndNoOtherIsAsked(): void
+    {
+        $bars = [];
+        foreach ([60, 300, 900, 3600, 14400, 86400, 604800] as $seconds) {
+            $this->broker([['code' => '0', 'data' => []], ['code' => '0', 'data' => []]])->readCandles('BTC-USDT', $seconds, new DateTimeImmutable('2025-12-05'));
+            preg_match('/bar=([^&]+)/', end($this->requests)['url'], $match);
+            $bars[] = $match[1];
+        }
+
+        $this->assertSame(['1m', '5m', '15m', '1H', '4H', '1Dutc', '1Wutc'], $bars);
+        $this->expectException(BrokerException::class);
+        $this->broker([])->readCandles('BTC-USDT', 120, new DateTimeImmutable('2025-12-05'));
+    }
+
+    public function testCandlesArePagedBackThroughTheLatestThenTheHistory(): void
+    {
+        $bar = static fn (int $ts): array => [(string) $ts, '1', '2', '0.5', '1.5', '3', '4.5', '4.5', '1'];
+        // From 2025-12-05 00:00 UTC to 06:00, one bar a minute: 361 in all.
+        $first = 1764892800000;
+        $last = $first + 360 * 60000;
+        $candles = $this->broker([
+            ['code' => '0', 'data' => array_map(static fn (int $index): array => $bar($last - $index * 60000), range(0, 299))],
+            // The latest run out at 05:00 minus one minute...
+            ['code' => '0', 'data' => [$bar($last - 300 * 60000)]],
+            // ...the history has the rest, and one OKX would not send before `from`.
+            ['code' => '0', 'data' => array_map(static fn (int $index): array => $bar($last - $index * 60000), range(301, 361))],
+        ])->readCandles('BTC-USDT', 60, new DateTimeImmutable('2025-12-05 00:00:00'), new DateTimeImmutable('2025-12-05 06:00:00'));
+
+        $this->assertCount(361, $candles);
+        $this->assertSame('2025-12-05 00:00:00', $candles[0]->openedAt->format('Y-m-d H:i:s'));
+        $this->assertSame('2025-12-05 06:00:00', end($candles)->openedAt->format('Y-m-d H:i:s'));
+        $this->assertCount(3, $this->requests);
+        // Each page asks for what is older than the last one's oldest.
+        $this->assertStringContainsString('/api/v5/market/candles?', $this->requests[1]['url']);
+        $this->assertStringContainsString('after='.($last - 299 * 60000).'&', $this->requests[1]['url']);
+        $this->assertStringContainsString('/api/v5/market/history-candles?', $this->requests[2]['url']);
+        $this->assertStringContainsString('after='.($last - 300 * 60000).'&', $this->requests[2]['url']);
+    }
+
+    public function testAMarketOkxDoesNotHaveIsABrokerException(): void
+    {
+        $this->expectException(BrokerException::class);
+        $this->expectExceptionMessage('51001');
+        $this->broker([['code' => '51001', 'msg' => "Instrument ID doesn't exist.", 'data' => []]])->readCandles('NOPE-USDT', 60, new DateTimeImmutable('2025-12-05'));
+    }
 
     /**
      * @param list<array<string, mixed>> $answers

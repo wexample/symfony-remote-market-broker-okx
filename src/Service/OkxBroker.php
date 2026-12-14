@@ -15,6 +15,7 @@ use Wexample\SymfonyRemoteMarketBroker\Class\AccountTransfer;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerCapabilities;
 use Wexample\SymfonyRemoteMarketBroker\Class\BrokerFees;
 use Wexample\SymfonyRemoteMarketBroker\Class\ListedMarket;
+use Wexample\SymfonyRemoteMarketBroker\Class\MarketCandle;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarginMode;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
@@ -26,6 +27,7 @@ use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerNotConfiguredException;
 use Wexample\SymfonyRemoteMarketBroker\Helper\DecimalHelper;
 use Wexample\SymfonyRemoteMarketBroker\Interface\AccountBalanceReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\CandleReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\CapabilityReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
@@ -47,12 +49,13 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
  * Its fees are the account's own tier (`/account/trade-fee`) — a European
  * account's are not the international site's. A price is the market's last
  * trade, public. Its markets, its spot pairs and perpetual swaps live now,
- * public too (`/public/instruments`).
+ * public too (`/public/instruments`), and their past bars
+ * (`/market/candles`, `/market/history-candles`).
  *
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, RemoteInterface
+class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, CandleReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://www.okx.com';
 
@@ -73,6 +76,25 @@ class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterf
 
     /** A withdrawal's state once it is done: success (`2`). */
     private const array WITHDRAWN = ['2'];
+
+    /**
+     * OKX's bar for each width: the day and the week opened at 00:00 UTC
+     * (`1Dutc`, `1Wutc`, a week from Monday), as every other broker's — its
+     * own `1D` and `1W` open at 00:00 in Hong Kong, 16:00 UTC.
+     */
+    private const array BARS = [60 => '1m', 300 => '5m', 900 => '15m', 3600 => '1H', 14400 => '4H', 86400 => '1Dutc', 604800 => '1Wutc'];
+
+    /** What a bar is, in the order OKX sends it. */
+    private const array CANDLE_FIELDS = ['ts', 'o', 'h', 'l', 'c', 'vol', 'volCcy', 'volCcyQuote', 'confirm'];
+
+    /** The bars a page of either history holds at most. */
+    private const int CANDLES_PAGE = 300;
+
+    /** Its latest bars, the one still open with them: 1,440 of each width. */
+    private const string RECENT_CANDLES = '/api/v5/market/candles';
+
+    /** Its bars from the years before. */
+    private const string OLDER_CANDLES = '/api/v5/market/history-candles';
 
     public function __construct(
         private readonly ?HttpClientInterface $httpClient = null,
@@ -231,6 +253,73 @@ class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterf
             null === self::decimal($instrument['lever'] ?? null) ? null : (float) $instrument['lever'],
             $instrument,
         );
+    }
+
+    /**
+     * Public. Newest first, `CANDLES_PAGE` a page: `after` asks for the older
+     * ones, `before` for the newer, both exclusive — the window's bounds the
+     * first time, then each page's oldest. Its latest 1,440 bars are read,
+     * then its history beyond, until a bar older than `from` would come.
+     *
+     * The volume is in the base asset: a spot pair's `vol`; a derivative's
+     * `volCcy` — its `vol` is in contracts.
+     */
+    public function readCandles(
+        string $symbol,
+        int $seconds,
+        DateTimeInterface $from,
+        ?DateTimeInterface $to = null
+    ): array {
+        $bar = self::BARS[$seconds] ?? throw new BrokerException(sprintf('OKX has no bars %d seconds wide.', $seconds));
+        $first = (int) self::msOf($from);
+        $last = null === $to ? null : (int) self::msOf($to);
+        $query = ['instId' => $symbol, 'bar' => $bar, 'after' => null === $last ? null : (string) ($last + 1), 'before' => (string) max($first - 1, 0), 'limit' => self::CANDLES_PAGE];
+        $path = self::RECENT_CANDLES;
+        $rows = [];
+        while (true) {
+            $page = $this->get($path, $query, false);
+            foreach ($page as $row) {
+                $rows[(int) $row[0]] = $row;
+            }
+            $oldest = self::decimal(end($page)[0] ?? null);
+            if (null !== $oldest) {
+                $query['after'] = $oldest;
+                if ((int) $oldest - $seconds * 1000 < $first) {
+                    break;
+                }
+            }
+            if (self::CANDLES_PAGE === count($page)) {
+                continue;
+            }
+            // The latest bars run out: the rest, if any, is in the history.
+            if (self::RECENT_CANDLES !== $path) {
+                break;
+            }
+            $path = self::OLDER_CANDLES;
+        }
+        ksort($rows);
+        // A derivative's instrument says more than its pair: `BTC-USDT-SWAP`, `BTC-USD-251226`.
+        $inContracts = count(explode('-', $symbol)) > 2;
+
+        $candles = [];
+        foreach ($rows as $openedAt => $row) {
+            if ($openedAt < $first || (null !== $last && $openedAt > $last)) {
+                continue;
+            }
+            $candle = array_combine(self::CANDLE_FIELDS, array_slice(array_pad($row, count(self::CANDLE_FIELDS), null), 0, count(self::CANDLE_FIELDS)));
+            $candles[] = new MarketCandle(
+                self::dateOf($openedAt),
+                $seconds,
+                $candle['o'],
+                $candle['h'],
+                $candle['l'],
+                $candle['c'],
+                self::decimal($inContracts ? $candle['volCcy'] : $candle['vol']),
+                $candle,
+            );
+        }
+
+        return $candles;
     }
 
     public function readFills(
