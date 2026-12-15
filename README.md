@@ -1,6 +1,6 @@
 # symfony-remote-market-broker-okx
 
-Version: 6.0.0
+Version: 6.0.1
 
 OKX for symfony-remote-market-broker: the account's balance, positions and fills, read with a read-only key
 
