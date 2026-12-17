@@ -32,6 +32,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\CapabilityReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FeeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\FillReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\MarketListReaderInterface;
+use Wexample\SymfonyRemoteMarketBroker\Interface\PositionModeReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PositionReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\PriceReaderInterface;
 use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
@@ -55,7 +56,7 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, CandleReaderInterface, RemoteInterface
+class OkxBroker implements CapabilityReaderInterface, PositionModeReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, CandleReaderInterface, RemoteInterface
 {
     public const string DEFAULT_URL = 'https://www.okx.com';
 
@@ -133,6 +134,14 @@ class OkxBroker implements CapabilityReaderInterface, AccountBalanceReaderInterf
             marginModes: [MarginMode::Cross, MarginMode::Isolated, MarginMode::Cash],
             orderTypes: [OrderType::Market, OrderType::Limit, OrderType::StopMarket, OrderType::StopLimit],
         );
+    }
+
+    /** As the account is set at OKX (`posMode`): long/short mode, a long and a short side by side; else net. */
+    public function readPositionMode(): PositionMode
+    {
+        $account = $this->get('/api/v5/account/config')[0] ?? throw new BrokerException('OKX answered no account.');
+
+        return 'long_short_mode' === ($account['posMode'] ?? null) ? PositionMode::Hedge : PositionMode::Net;
     }
 
     public function checkStatus(): RemoteStatus

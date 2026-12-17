@@ -9,6 +9,7 @@ use Symfony\Component\HttpClient\Response\MockResponse;
 use Wexample\PhpRemote\Enum\RemoteState;
 use Wexample\SymfonyRemoteMarketBroker\Enum\FillSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\MarketKind;
+use Wexample\SymfonyRemoteMarketBroker\Enum\PositionMode;
 use Wexample\SymfonyRemoteMarketBroker\Enum\PositionSide;
 use Wexample\SymfonyRemoteMarketBroker\Enum\TransferDirection;
 use Wexample\SymfonyRemoteMarketBroker\Exception\BrokerException;
@@ -53,6 +54,13 @@ class OkxBrokerTest extends TestCase
         $this->assertCount(2, $positions);
         $this->assertSame([PositionSide::Short, '0.02', 3.0], [$positions[0]->side, $positions[0]->quantity, $positions[0]->leverage]);
         $this->assertSame([PositionSide::Short, null, null], [$positions[1]->side, $positions[1]->markPrice, $positions[1]->leverage]);
+    }
+
+    public function testTheAccountSaysWhichWayItHoldsPositions(): void
+    {
+        $this->assertSame(PositionMode::Hedge, $this->broker([['code' => '0', 'data' => [['posMode' => 'long_short_mode']]]])->readPositionMode());
+        $this->assertSame('https://eea.okx.com/api/v5/account/config', $this->requests[0]['url']);
+        $this->assertSame(PositionMode::Net, $this->broker([['code' => '0', 'data' => [['posMode' => 'net_mode']]]])->readPositionMode());
     }
 
     public function testFillsAreReadEveryKindPageAfterPageOldestFirstTheFeeTurnedOver(): void
