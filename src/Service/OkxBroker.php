@@ -158,6 +158,14 @@ class OkxBroker extends AbstractHttpBroker implements CapabilityReaderInterface,
             : null;
     }
 
+    /**
+     * Sent as headers only; named for an answer that would quote them.
+     */
+    protected function getSecrets(): array
+    {
+        return [$this->apiKey, $this->apiSecret, $this->apiPassphrase];
+    }
+
     protected function getTitle(): string
     {
         return 'OKX';
