@@ -3,12 +3,15 @@
 namespace Wexample\SymfonyRemoteMarketBrokerOkx\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
-use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Wexample\PhpApi\Common\ClientOptions;
+use Wexample\SymfonyRemote\Tests\Traits\TestCase\RemoteTestCaseTrait;
 use Wexample\SymfonyRemoteMarketBrokerOkx\DependencyInjection\WexampleSymfonyRemoteMarketBrokerOkxExtension;
 use Wexample\SymfonyRemoteMarketBrokerOkx\Service\OkxBroker;
 
 class ExtensionTest extends TestCase
 {
+    use RemoteTestCaseTrait;
+
     private const array VARIABLES = ['OKX_API_URL', 'OKX_API_KEY'];
 
     /** @var array<string, string|false> what the machine holds, given back after the test */
@@ -48,14 +51,16 @@ class ExtensionTest extends TestCase
         $this->assertSame(OkxBroker::DEFAULT_URL, $this->read($this->built(), 'url'));
     }
 
+    public function testItsOptionsAreTheBundles(): void
+    {
+        $broker = $this->buildRemoteService(new WexampleSymfonyRemoteMarketBrokerOkxExtension(), OkxBroker::class, ['options' => ['timeout' => 20]]);
+
+        $this->assertEquals(new ClientOptions(timeout: 20), $this->read($broker, 'options'));
+    }
+
     private function built(): OkxBroker
     {
-        $container = new ContainerBuilder();
-        (new WexampleSymfonyRemoteMarketBrokerOkxExtension())->load([], $container);
-        $container->getDefinition(OkxBroker::class)->setPublic(true);
-        $container->compile(true);
-
-        return $container->get(OkxBroker::class);
+        return $this->buildRemoteService(new WexampleSymfonyRemoteMarketBrokerOkxExtension(), OkxBroker::class);
     }
 
     private function read(object $broker, string $property): mixed

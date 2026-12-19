@@ -4,6 +4,7 @@ namespace Wexample\SymfonyRemoteMarketBrokerOkx\DependencyInjection;
 
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Wexample\SymfonyHelpers\DependencyInjection\AbstractWexampleSymfonyExtension;
+use Wexample\SymfonyRemote\Helper\ClientOptionsConfigHelper;
 use Wexample\SymfonyRemoteMarketBrokerOkx\Service\OkxBroker;
 
 class WexampleSymfonyRemoteMarketBrokerOkxExtension extends AbstractWexampleSymfonyExtension
@@ -24,5 +25,8 @@ class WexampleSymfonyRemoteMarketBrokerOkxExtension extends AbstractWexampleSymf
             __DIR__,
             $container
         );
+
+        $container->getDefinition(OkxBroker::class)
+            ->setArgument('$options', ClientOptionsConfigHelper::createDefinition($config['options']));
     }
 }

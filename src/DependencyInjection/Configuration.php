@@ -4,6 +4,7 @@ namespace Wexample\SymfonyRemoteMarketBrokerOkx\DependencyInjection;
 
 use Symfony\Component\Config\Definition\Builder\TreeBuilder;
 use Symfony\Component\Config\Definition\ConfigurationInterface;
+use Wexample\SymfonyRemote\Helper\ClientOptionsConfigHelper;
 
 class Configuration implements ConfigurationInterface
 {
@@ -17,7 +18,8 @@ class Configuration implements ConfigurationInterface
                 ->scalarNode('api_key')->defaultValue('%env(default::OKX_API_KEY)%')->info('A read-only API key; empty, the broker reads Unconfigured.')->end()
                 ->scalarNode('api_secret')->defaultValue('%env(default::OKX_API_SECRET)%')->info('Its secret.')->end()
                 ->scalarNode('api_passphrase')->defaultValue('%env(default::OKX_API_PASSPHRASE)%')->info('The passphrase chosen with the key.')->end()
-            ->end();
+            ->end()
+            ->append(ClientOptionsConfigHelper::createNode());
 
         return $treeBuilder;
     }

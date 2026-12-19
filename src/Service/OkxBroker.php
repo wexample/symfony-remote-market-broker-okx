@@ -4,10 +4,11 @@ namespace Wexample\SymfonyRemoteMarketBrokerOkx\Service;
 
 use DateTimeImmutable;
 use DateTimeInterface;
-use Symfony\Contracts\HttpClient\Exception\ExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+use Symfony\Contracts\HttpClient\ResponseInterface;
+use Wexample\PhpApi\Common\ClientOptions;
 use Wexample\PhpRemote\Class\RemoteStatus;
-use Wexample\PhpRemote\Interface\RemoteInterface;
+use Wexample\SymfonyRemoteMarketBroker\Class\AbstractHttpBroker;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountBalance;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountFill;
 use Wexample\SymfonyRemoteMarketBroker\Class\AccountPosition;
@@ -56,8 +57,12 @@ use Wexample\SymfonyRemoteMarketBroker\Interface\TransferReaderInterface;
  * A request is signed with the key's secret and carries its passphrase. An
  * account opened in the European Economic Area answers on `eea.okx.com` only.
  */
-class OkxBroker implements CapabilityReaderInterface, PositionModeReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, CandleReaderInterface, RemoteInterface
+class OkxBroker extends AbstractHttpBroker implements CapabilityReaderInterface, PositionModeReaderInterface, AccountBalanceReaderInterface, PositionReaderInterface, FillReaderInterface, FeeReaderInterface, TransferReaderInterface, PriceReaderInterface, MarketListReaderInterface, CandleReaderInterface
 {
+    public const string NAME = 'okx';
+
+    public const string KEY = 'market_broker_okx';
+
     public const string DEFAULT_URL = 'https://www.okx.com';
 
     /** Every kind of instrument a fill can be on: OKX reads the history of one at a time. */
@@ -98,22 +103,24 @@ class OkxBroker implements CapabilityReaderInterface, PositionModeReaderInterfac
     private const string OLDER_CANDLES = '/api/v5/market/history-candles';
 
     public function __construct(
-        private readonly ?HttpClientInterface $httpClient = null,
+        HttpClientInterface $httpClient,
         private readonly string $url = self::DEFAULT_URL,
         private readonly ?string $apiKey = null,
         private readonly ?string $apiSecret = null,
         private readonly ?string $apiPassphrase = null,
+        ClientOptions $options = new ClientOptions(),
     ) {
+        parent::__construct($httpClient, $options);
     }
 
     public function getName(): string
     {
-        return 'okx';
+        return self::NAME;
     }
 
     public function getKey(): string
     {
-        return 'market_broker_okx';
+        return self::KEY;
     }
 
     public function getLabel(): string
@@ -144,11 +151,20 @@ class OkxBroker implements CapabilityReaderInterface, PositionModeReaderInterfac
         return 'long_short_mode' === ($account['posMode'] ?? null) ? PositionMode::Hedge : PositionMode::Net;
     }
 
-    public function checkStatus(): RemoteStatus
+    protected function getUnconfiguredReason(): ?string
     {
-        if (! $this->isConfigured()) {
-            return RemoteStatus::unconfigured('No OKX API key, secret or passphrase.');
-        }
+        return '' === (string) $this->apiKey || '' === (string) $this->apiSecret || '' === (string) $this->apiPassphrase
+            ? 'No OKX API key, secret or passphrase.'
+            : null;
+    }
+
+    protected function getTitle(): string
+    {
+        return 'OKX';
+    }
+
+    protected function probe(): RemoteStatus
+    {
         $account = $this->get('/api/v5/account/config')[0] ?? [];
 
         // A key that may trade or withdraw works as well, but holds more than this needs.
@@ -501,34 +517,28 @@ class OkxBroker implements CapabilityReaderInterface, PositionModeReaderInterfac
         array $query = [],
         bool $signed = true
     ): array {
-        if (null === $this->httpClient || ($signed && ! $this->isConfigured())) {
+        if ($signed && ! $this->isConfigured()) {
             throw new BrokerNotConfiguredException('OKX is not configured: an API key, its secret and passphrase are needed.');
         }
         $requestPath = $path.($query ? '?'.http_build_query(array_filter($query, static fn (mixed $value): bool => null !== $value)) : '');
         $timestamp = (new DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.v\Z');
 
-        try {
-            $answer = $this->httpClient->request('GET', rtrim($this->url, '/').$requestPath, [
-                'headers' => $signed ? [
-                    'OK-ACCESS-KEY' => $this->apiKey,
-                    'OK-ACCESS-SIGN' => base64_encode(hash_hmac('sha256', $timestamp.'GET'.$requestPath, (string) $this->apiSecret, true)),
-                    'OK-ACCESS-TIMESTAMP' => $timestamp,
-                    'OK-ACCESS-PASSPHRASE' => $this->apiPassphrase,
-                ] : [],
-            ])->toArray(false);
-        } catch (ExceptionInterface $exception) {
-            throw new BrokerException('OKX is out of reach: '.$exception->getMessage(), 0, $exception);
-        }
-        if ('0' !== (string) ($answer['code'] ?? '')) {
-            throw new BrokerException(sprintf('OKX refused %s: %s %s', $path, $answer['code'] ?? '?', $answer['msg'] ?? ''));
-        }
+        return $this->request('GET', rtrim($this->url, '/').$requestPath, [
+            'headers' => $signed ? [
+                'OK-ACCESS-KEY' => $this->apiKey,
+                'OK-ACCESS-SIGN' => base64_encode(hash_hmac('sha256', $timestamp.'GET'.$requestPath, (string) $this->apiSecret, true)),
+                'OK-ACCESS-TIMESTAMP' => $timestamp,
+                'OK-ACCESS-PASSPHRASE' => $this->apiPassphrase,
+            ] : [],
+        ], static function (ResponseInterface $response) use ($path): array {
+            $answer = $response->toArray(false);
 
-        return $answer['data'] ?? [];
-    }
+            if ('0' !== (string) ($answer['code'] ?? '')) {
+                throw new BrokerException(sprintf('OKX refused %s: %s %s', $path, $answer['code'] ?? '?', $answer['msg'] ?? ''));
+            }
 
-    private function isConfigured(): bool
-    {
-        return null !== $this->httpClient && '' !== (string) $this->apiKey && '' !== (string) $this->apiSecret && '' !== (string) $this->apiPassphrase;
+            return $answer['data'] ?? [];
+        });
     }
 
     /** A decimal OKX sends, or null for the empty text it sends for a value it has not. */
